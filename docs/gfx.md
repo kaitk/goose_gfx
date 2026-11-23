@@ -241,6 +241,9 @@ fields in the same order, and the same constant values.
   packed one after another as a Goose struct lays out its fields, per vertex
   from buffer 0, from `instance_location` on per instance from buffer 1.
   `PipelineDesc.formats` overrides a location's format, for bytes as colors.
+* **Alpha-to-coverage** (`PipelineDesc.alpha_to_coverage`) turns the first
+  target's alpha into a sample mask in a multisampled target, for cut-out
+  foliage and fences without sorting; with one sample it does nothing.
 * **Indirect draws and dispatches** read their arguments from a
   `BUFFER_INDIRECT` buffer, which a compute shader fills when it is also
   `BUFFER_COMPUTE_WRITE`, so work sized on the GPU needs no read back to
