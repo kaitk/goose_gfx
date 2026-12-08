@@ -388,9 +388,50 @@ void gs_gfx_draw_indexed(int64_t indices, int64_t instances, int64_t first_index
                                  (Uint32)first_instance);
 }
 
+/* The BUFFER_INDIRECT buffer that `count` records of `size` bytes are read
+   from, at `offset`; NULL, a misuse, if they are not all in it. */
+static gfx_buffer_slot *gfx_indirect(gs_gfx_buffer b, int64_t offset, int64_t count,
+                                     int64_t size, const char *what) {
+    gfx_buffer_slot *s = gfx_buffer_slot_of(b);
+    if (!s) return NULL;
+    if (!(s->usage & SDL_GPU_BUFFERUSAGE_INDIRECT)) {
+        gfx_misuse("%s: the buffer was not created BUFFER_INDIRECT", what);
+        return NULL;
+    }
+    if (offset < 0 || offset % 4 || count < 0 || offset > s->size ||
+        count > (s->size - offset) / size) {
+        gfx_misuse("%s: %lld record(s) of %lld bytes at offset %lld (a multiple of 4) are not all "
+                   "in a buffer of %u", what, (long long)count, (long long)size, (long long)offset,
+                   s->size);
+        return NULL;
+    }
+    return s;
+}
+
+void gs_gfx_draw_indirect(gs_gfx_buffer b, int64_t offset, int64_t draws) {
+    if (!gfx_ready_to_draw("draw_indirect")) return;
+    gfx_buffer_slot *s = gfx_indirect(b, offset, draws, sizeof(SDL_GPUIndirectDrawCommand),
+                                      "draw_indirect");
+    if (!s || !draws) return;
+    SDL_DrawGPUPrimitivesIndirect(gfx.pass, s->buf, (Uint32)offset, (Uint32)draws);
+}
+
+void gs_gfx_draw_indexed_indirect(gs_gfx_buffer b, int64_t offset, int64_t draws) {
+    if (!gfx_ready_to_draw("draw_indexed_indirect")) return;
+    if (!gfx.index_bound) {
+        gfx_misuse("draw_indexed_indirect with no index buffer bound");
+        return;
+    }
+    gfx_buffer_slot *s = gfx_indirect(b, offset, draws, sizeof(SDL_GPUIndexedIndirectDrawCommand),
+                                      "draw_indexed_indirect");
+    if (!s || !draws) return;
+    SDL_DrawGPUIndexedPrimitivesIndirect(gfx.pass, s->buf, (Uint32)offset, (Uint32)draws);
+}
+
 /* --- compute ----------------------------------------------------------------- */
 
-uint8_t gs_gfx_begin_compute(gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_slice rw_textures) {
+static uint8_t gfx_begin_compute(gs_gfx_buffer_slice rw_buffers,
+                                 gs_gfx_texture_view_slice rw_textures) {
     if (!gfx_need_device("begin_compute")) return 0;
     if (gfx.pass || gfx.cpass)
         return gfx_misuse("begin_compute inside a %s pass: end it first",
@@ -407,16 +448,28 @@ uint8_t gs_gfx_begin_compute(gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_slic
                               "BUFFER_COMPUTE_WRITE", (long long)i);
         SDL_zero(bb[i]);
         bb[i].buffer = s->buf;
+        gfx.compute_rw_ids[i] = rw_buffers.data[i].id;
     }
     for (int64_t i = 0; i < rw_textures.len; i++) {
-        gfx_texture_slot *s = gfx_texture_slot_of(rw_textures.data[i]);
+        const gs_gfx_texture_view *v = &rw_textures.data[i];
+        gfx_texture_slot *s = gfx_texture_slot_of(v->texture);
         if (!s) return 0;
         if (!(s->usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                           SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)))
             return gfx_misuse("begin_compute: read-write texture %lld was not created "
                               "COMPUTE_WRITE or COMPUTE_READ_WRITE", (long long)i);
+        /* A 3D texture is written whole at a mip: SDL_GPU views all of its
+           depth, so its layers are not a texture's layers. */
+        int32_t layers = s->desc.kind == GS_GFX_TEXTURE_CUBE ? 6
+                       : s->desc.kind == GS_GFX_TEXTURE_2D_ARRAY ? s->desc.depth : 1;
+        if (v->mip < 0 || v->mip >= s->desc.mips || v->layer < 0 || v->layer >= layers)
+            return gfx_misuse("begin_compute: read-write texture %lld has no mip %d, layer %d "
+                              "(%d mip(s), %d layer(s))", (long long)i, v->mip, v->layer,
+                              s->desc.mips, layers);
         SDL_zero(tb[i]);
         tb[i].texture = s->tex;
+        tb[i].mip_level = (Uint32)v->mip;
+        tb[i].layer = (Uint32)v->layer;
     }
     SDL_GPUCommandBuffer *cb = gfx_cmd();
     if (!cb) return 0;
@@ -429,6 +482,23 @@ uint8_t gs_gfx_begin_compute(gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_slic
     gfx.samplers_bound[GS_GFX_COMPUTE] = gfx.textures_bound[GS_GFX_COMPUTE] = 0;
     gfx.buffers_bound[GS_GFX_COMPUTE] = 0;
     return 1;
+}
+
+uint8_t gs_gfx_begin_compute(gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_slice rw_textures) {
+    gs_gfx_texture_view views[8];
+    gs_gfx_texture_view_slice vs = { views, rw_textures.len };
+    if (rw_textures.len > 8)
+        return gfx_misuse("begin_compute: at most 8 read-write buffers and 8 textures");
+    for (int64_t i = 0; i < rw_textures.len; i++) {
+        views[i].texture = rw_textures.data[i];
+        views[i].mip = views[i].layer = 0;
+    }
+    return gfx_begin_compute(rw_buffers, vs);
+}
+
+uint8_t gs_gfx_begin_compute_views(gs_gfx_buffer_slice rw_buffers,
+                                   gs_gfx_texture_view_slice rw_textures) {
+    return gfx_begin_compute(rw_buffers, rw_textures);
 }
 
 void gs_gfx_end_compute(void) {
@@ -475,4 +545,28 @@ void gs_gfx_dispatch(int64_t x, int64_t y, int64_t z) {
     }
     if (!gfx_stage_ready(GS_GFX_COMPUTE, &gfx.compute->info, "dispatch")) return;
     SDL_DispatchGPUCompute(gfx.cpass, (Uint32)x, (Uint32)y, (Uint32)z);
+}
+
+void gs_gfx_dispatch_indirect(gs_gfx_buffer b, int64_t offset) {
+    if (!gfx.cpass) {
+        gfx_misuse("dispatch_indirect outside a compute pass");
+        return;
+    }
+    if (!gfx.compute) {
+        gfx_misuse("dispatch_indirect with no compute pipeline bound");
+        return;
+    }
+    if (!gfx_stage_ready(GS_GFX_COMPUTE, &gfx.compute->info, "dispatch_indirect")) return;
+    gfx_buffer_slot *s = gfx_indirect(b, offset, 1, sizeof(SDL_GPUIndirectDispatchCommand),
+                                      "dispatch_indirect");
+    if (!s) return;
+    /* Nothing orders a pass's own writes before its dispatches read their
+       counts: SDL_GPU synchronizes between passes only. */
+    for (int i = 0; i < gfx.compute_rw_buffers; i++)
+        if (gfx.compute_rw_ids[i] == b.id) {
+            gfx_misuse("dispatch_indirect: this compute pass writes the buffer it reads the group "
+                       "counts from; write them in an earlier pass");
+            return;
+        }
+    SDL_DispatchGPUComputeIndirect(gfx.cpass, s->buf, (Uint32)offset);
 }

@@ -66,6 +66,13 @@ let SYSTEM_GAMEPADS: i32 = 128;
 // A window, input, events and time, and no GPU device: another renderer draws
 // into native_window() and tells presented() what it showed each frame.
 let WINDOW_ONLY: i32 = 64;
+// The GPU backend to make the device on, at most one of them; open() fails
+// if that backend can't make one. Without one SDL picks: Direct3D 12 on
+// Windows, Metal on Apple's systems, Vulkan elsewhere. SDL_GPU_DRIVER in the
+// environment ("vulkan", "direct3d12" or "metal") overrides either.
+let VULKAN: i32 = 512;
+let D3D12: i32 = 1024;
+let METAL: i32 = 2048;
 // native_kind() on Linux: what native_window() and native_display() are.
 let NATIVE_WAYLAND: i32 = 1;
 let NATIVE_X11: i32 = 2;
@@ -346,11 +353,13 @@ fn open(title: const u8[:], width: i64, height: i64) -> bool { open(title, width
 // shows: for tests, and for tools that only compute or render to files.
 extern fn open_headless(width: i64, height: i64, flags: i64) -> bool = "gs_gfx_open_headless";
 fn open_headless(width: i64, height: i64) -> bool { open_headless(width, height, 0) }
-// WINDOW_ONLY: the window's native handle for the renderer that draws into
-// it, as a u64: a CAMetalLayer on Apple's systems, the HWND on Windows, the
-// ANativeWindow on Android (a new one each time the app comes back to the
-// foreground, 0 in the background), on Linux the wl_surface on Wayland or the
-// X11 window's number; 0 headless.
+// The window's native handle, as a u64. With WINDOW_ONLY, the one for the
+// renderer that draws into it: a CAMetalLayer on Apple's systems, the HWND
+// on Windows, the ANativeWindow on Android (a new one each time the app comes
+// back to the foreground, 0 in the background), on Linux the wl_surface on
+// Wayland or the X11 window's number. A window gfx draws into gives the same,
+// except the NSWindow or UIWindow on Apple's systems, and 0 on Linux under
+// another video driver; 0 headless.
 extern fn native_window() -> u64 = "gs_gfx_native_window";
 // WINDOW_ONLY on Linux: the wl_display or X11 Display* that native_window()
 // belongs to; 0 elsewhere and headless.
@@ -622,6 +631,11 @@ fn update_buffer(b: Buffer, data: const u8[:]) -> bool { update_buffer(b, 0, dat
 extern fn read_buffer_into(b: Buffer, offset: i64, out: u8[:]) -> bool = "gs_gfx_read_buffer";
 extern fn buffer_size(b: Buffer) -> i64 = "gs_gfx_buffer_size";
 extern fn release(b: Buffer) = "gs_gfx_release_buffer";
+// Copies `size` bytes of `src` from `src_offset` into `dst` at
+// `dst_offset`, on the GPU, between passes, in order with the work around
+// it; sizes and offsets multiples of 4. Not within one buffer.
+extern fn copy_buffer(src: Buffer, src_offset: i64, dst: Buffer, dst_offset: i64,
+                      size: i64) -> bool = "gs_gfx_copy_buffer";
 
 // Reads back `out.len` bytes from `offset`, once the GPU has done
 // everything submitted before. Not inside a pass.
@@ -639,6 +653,39 @@ fn read_buffer<T>(b: Buffer, out: T[>..]&, count: i64) -> bool {
     append_as(raw, out);
     ok
 }
+
+// --- read backs collected later ------------------------------------------------
+
+// A read back that waits for nothing: the copy is recorded between passes,
+// in order with the work around it, as read_buffer's is, and collected once
+// the GPU has done it, a frame or two later. A program reading results back
+// every frame then never holds the CPU until the GPU catches up.
+struct Readback { id: u32 }
+extern fn read_buffer_later(b: Buffer, offset: i64, size: i64) -> Readback = "gs_gfx_read_buffer_later";
+extern fn read_texture_later_region(t: Texture, region: const Region&) -> Readback = "gs_gfx_read_texture_later";
+fn read_texture_later(t: Texture, region: Region) -> Readback {
+    read_texture_later_region(t, region)
+}
+// Whether the GPU has done the copy, so collect() won't wait; never waits
+// itself. Work goes to the GPU at frame(), flush() and the read backs that
+// wait, so one made this frame is ready at the earliest after the next
+// frame(). Also true when the copy failed, which collect() then reports.
+extern fn readback_ready(r: Readback) -> bool = "gs_gfx_readback_ready";
+extern fn readback_size(r: Readback) -> i64 = "gs_gfx_readback_size";
+// The bytes read back into `out`, of readback_size(r), waiting for the GPU
+// if it hasn't got there yet, and releases r.
+extern fn collect_into(r: Readback, out: u8[:]) -> bool = "gs_gfx_collect";
+// Appends what r read back to `out`, as the elements of out's type, as
+// read_buffer<T> does, and releases r.
+fn collect<T>(r: Readback, out: T[>..]&) -> bool {
+    var raw: u8[>..] = [];
+    raw.resize(readback_size(r), 0);
+    let ok = collect_into(r, raw);
+    check();
+    append_as(raw, out);
+    ok
+}
+extern fn release(r: Readback) = "gs_gfx_release_readback";
 
 // --- textures and samplers -----------------------------------------------------
 
@@ -731,6 +778,20 @@ fn texture_info(t: Texture) -> TextureDesc {
     d
 }
 extern fn release(t: Texture) = "gs_gfx_release_texture";
+// Copies the part of `src` that `from` names (w 0: the whole mip) into `dst`
+// at the mip, layer and x, y, z that `to` names, its size 0 or from's, on
+// the GPU, between passes. The two have one format, neither multisampled,
+// and a depth or compressed texture goes a whole mip at a time. Within one
+// texture, between different mips or layers only.
+extern fn copy_texture_region(src: Texture, from: const Region&, dst: Texture,
+                              to: const Region&) -> bool = "gs_gfx_copy_texture";
+fn copy_texture(src: Texture, from: Region, dst: Texture, to: Region) -> bool {
+    copy_texture_region(src, from, dst, to)
+}
+// The whole of mip 0 of layer 0.
+fn copy_texture(src: Texture, dst: Texture) -> bool {
+    copy_texture(src, Region {}, dst, Region {})
+}
 
 // The bytes one texel of `format` takes.
 fn texel_size(format: i32) -> i64 {
@@ -818,20 +879,48 @@ extern fn draw_indexed(indices: i64, instances: i64, first_index: i64,
 fn draw_indexed(indices: i64) { draw_indexed(indices, 1, 0, 0, 0) }
 fn draw_indexed_instanced(indices: i64, instances: i64) { draw_indexed(indices, instances, 0, 0, 0) }
 
+// What the indirect draws read, `draws` records one after another from a
+// BUFFER_INDIRECT buffer at `offset`, a multiple of 4: draw()'s and
+// draw_indexed()'s arguments. A compute shader fills them in an earlier pass
+// when the buffer is also BUFFER_COMPUTE_WRITE; there they are a uint[4] and
+// a uint[5] whose fourth is an int. A record of 0 vertices or instances
+// draws nothing, so a list of a fixed length can leave records unused.
+struct DrawCommand { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 }
+struct IndexedDrawCommand { indices: u32, instances: u32, first_index: u32, vertex_offset: i32,
+                            first_instance: u32 }
+extern fn draw_indirect(b: Buffer, offset: i64, draws: i64) = "gs_gfx_draw_indirect";
+extern fn draw_indexed_indirect(b: Buffer, offset: i64, draws: i64) = "gs_gfx_draw_indexed_indirect";
+
 // --- compute -------------------------------------------------------------------
 
 // A compute pass writing these buffers and textures: the shader's
-// read-write storage resources, in binding order.
+// read-write storage resources, in binding order. A texture is written at
+// mip 0 of layer 0; a TextureView names another mip or layer.
 extern fn begin_compute(rw_buffers: const Buffer[:],
                         rw_textures: const Texture[:]) -> bool = "gs_gfx_begin_compute";
 fn begin_compute(rw_buffers: const Buffer[:]) -> bool {
     let none: Texture[>..] = [];
     begin_compute(rw_buffers, none)
 }
+// One mip of one layer of a texture for a compute pass to write, which the
+// shader sees as an image2D: an array layer, or a cube face (+x, -x, +y, -y,
+// +z, -z). A 3D texture is written whole at a mip, its layer 0.
+struct TextureView { texture: Texture, mip: i32 = 0, layer: i32 = 0 }
+extern fn begin_compute_views(rw_buffers: const Buffer[:],
+                              rw_textures: const TextureView[:]) -> bool = "gs_gfx_begin_compute_views";
+fn begin_compute(rw_buffers: const Buffer[:], rw_textures: const TextureView[:]) -> bool {
+    begin_compute_views(rw_buffers, rw_textures)
+}
 extern fn end_compute() = "gs_gfx_end_compute";
 extern fn bind(p: ComputePipeline) = "gs_gfx_bind_compute_pipeline";
 // Runs x * y * z workgroups of the shader's local size.
 extern fn dispatch(x: i64, y: i64, z: i64) = "gs_gfx_dispatch";
+// dispatch() with its group counts read from a BUFFER_INDIRECT buffer at
+// `offset`, a multiple of 4: a uint[3] a compute shader wrote in an earlier
+// pass, each count at most 65535. Not this pass: it would read the counts
+// before its own writes are done.
+struct DispatchCommand { x: u32, y: u32, z: u32 }
+extern fn dispatch_indirect(b: Buffer, offset: i64) = "gs_gfx_dispatch_indirect";
 
 // --- matrices ------------------------------------------------------------------
 

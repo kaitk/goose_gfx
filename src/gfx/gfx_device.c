@@ -171,6 +171,8 @@ static void gfx_init_tables(void) {
     gfx.pipelines.item_size = sizeof(gfx_pipeline_slot);
     gfx.computes.what = "compute pipeline";
     gfx.computes.item_size = sizeof(gfx_compute_slot);
+    gfx.readbacks.what = "read back";
+    gfx.readbacks.item_size = sizeof(gfx_readback_slot);
 }
 
 /* --- command buffers ------------------------------------------------------- */
@@ -189,7 +191,10 @@ bool gfx_submit(void) {
     if (!gfx.cmd) return true;
     SDL_GPUCommandBuffer *cb = gfx.cmd;
     gfx.cmd = NULL;
-    return SDL_SubmitGPUCommandBuffer(cb) || gfx_sdl_fail("submitting commands");
+    if (!gfx.nwaiting) return SDL_SubmitGPUCommandBuffer(cb) || gfx_sdl_fail("submitting commands");
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
+    gfx_readbacks_submitted(fence, fence != NULL);
+    return fence || gfx_sdl_fail("submitting commands");
 }
 
 bool gfx_finish(void) {
@@ -199,9 +204,13 @@ bool gfx_finish(void) {
     if (!cb) return false;
     gfx.cmd = NULL;
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
-    if (!fence) return gfx_sdl_fail("submitting commands");
+    if (!fence) {
+        gfx_readbacks_submitted(NULL, false);
+        return gfx_sdl_fail("submitting commands");
+    }
     bool ok = SDL_WaitForGPUFences(gfx.dev, true, &fence, 1);
     SDL_ReleaseGPUFence(gfx.dev, fence);
+    gfx_readbacks_submitted(NULL, ok);
     return ok || gfx_sdl_fail("waiting for the GPU");
 }
 
@@ -390,6 +399,52 @@ static void gfx_seed_mouse(void) {
     gfx.mouse_y = gfx_to_pixels(gy - (float)wy, gfx.window_ph, gfx.window_h);
 }
 
+/* The window's native handle into gfx.native, with on Linux its display
+   and kind. For WINDOW_ONLY (window_only), the handle another renderer draws
+   into, and failing the open where there is none: on Apple's systems the
+   CAMetalLayer of a Metal view made for it. For a window gfx draws into, the
+   window itself, or NULL where the platform or video driver gives none: on
+   Apple's systems the NSWindow or UIWindow, as SDL's Metal device makes the
+   window's layer itself. */
+static bool gfx_record_native(bool window_only) {
+    SDL_PropertiesID props = SDL_GetWindowProperties(gfx.window);
+#ifdef SDL_PLATFORM_APPLE
+    if (window_only) {
+        gfx.metal_view = SDL_Metal_CreateView(gfx.window);
+        gfx.native = gfx.metal_view ? SDL_Metal_GetLayer(gfx.metal_view) : NULL;
+    } else {
+#ifdef SDL_PLATFORM_MACOS
+        gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+#else
+        gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
+#endif
+    }
+#elif defined(SDL_PLATFORM_WINDOWS)
+    gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+#elif defined(SDL_PLATFORM_ANDROID)
+    gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+#elif defined(SDL_PLATFORM_LINUX)
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (SDL_strcmp(driver, "wayland") == 0) {
+        gfx.native_kind = GS_GFX_NATIVE_WAYLAND;
+        gfx.native_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
+        gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
+    } else if (SDL_strcmp(driver, "x11") == 0) {
+        gfx.native_kind = GS_GFX_NATIVE_X11;
+        gfx.native_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+        gfx.native = (void *)(uintptr_t)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    } else if (window_only) {
+        return gfx_fail("WINDOW_ONLY: SDL's %s video driver gives no native window", driver);
+    }
+    if (!gfx.native_display) gfx.native = NULL;
+#else
+    (void)props;
+    if (window_only) return gfx_fail("WINDOW_ONLY: no native window on this platform");
+#endif
+    if (window_only && !gfx.native) return gfx_sdl_fail("getting the window's native handle");
+    return true;
+}
+
 /* WINDOW_ONLY's open: the window and its native handle, and no device. */
 static bool gfx_start_window_only(bool windowed, gs_gfx_bytes title, int64_t width,
                                   int64_t height, int64_t flags) {
@@ -412,39 +467,7 @@ static bool gfx_start_window_only(bool windowed, gs_gfx_bytes title, int64_t wid
             gs_gfx_close();
             return false;
         }
-#ifdef SDL_PLATFORM_APPLE
-        gfx.metal_view = SDL_Metal_CreateView(gfx.window);
-        gfx.native = gfx.metal_view ? SDL_Metal_GetLayer(gfx.metal_view) : NULL;
-#elif defined(SDL_PLATFORM_WINDOWS)
-        gfx.native = SDL_GetPointerProperty(SDL_GetWindowProperties(gfx.window),
-                                            SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
-#elif defined(SDL_PLATFORM_ANDROID)
-        gfx.native = SDL_GetPointerProperty(SDL_GetWindowProperties(gfx.window),
-                                            SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
-#elif defined(SDL_PLATFORM_LINUX)
-        SDL_PropertiesID props = SDL_GetWindowProperties(gfx.window);
-        const char *driver = SDL_GetCurrentVideoDriver();
-        if (SDL_strcmp(driver, "wayland") == 0) {
-            gfx.native_kind = GS_GFX_NATIVE_WAYLAND;
-            gfx.native_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
-            gfx.native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
-        } else if (SDL_strcmp(driver, "x11") == 0) {
-            gfx.native_kind = GS_GFX_NATIVE_X11;
-            gfx.native_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
-            gfx.native = (void *)(uintptr_t)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
-        } else {
-            gfx_fail("WINDOW_ONLY: SDL's %s video driver gives no native window", driver);
-            gs_gfx_close();
-            return false;
-        }
-        if (!gfx.native_display) gfx.native = NULL;
-#else
-        gfx_fail("WINDOW_ONLY: no native window on this platform");
-        gs_gfx_close();
-        return false;
-#endif
-        if (!gfx.native) {
-            gfx_sdl_fail("getting the window's native handle");
+        if (!gfx_record_native(true)) {
             gs_gfx_close();
             return false;
         }
@@ -495,6 +518,10 @@ static bool gfx_start(bool windowed, gs_gfx_bytes title, int64_t width, int64_t 
     if (headless && SDL_atoi(headless)) windowed = false;
     if (width < 1 || height < 1 || width > 16384 || height > 16384)
         return gfx_misuse("a screen of %lld x %lld pixels", (long long)width, (long long)height);
+    int64_t backend = flags & (GS_GFX_VULKAN | GS_GFX_D3D12 | GS_GFX_METAL);
+    if (backend & (backend - 1)) return gfx_misuse("open: at most one of VULKAN, D3D12 and METAL");
+    if (backend && (flags & GS_GFX_WINDOW_ONLY))
+        return gfx_misuse("open: WINDOW_ONLY makes no device, so it takes no VULKAN, D3D12 or METAL");
     gfx.error[0] = 0;
     gfx.flags = flags;
     gfx_init_tables();
@@ -560,6 +587,12 @@ static bool gfx_start(bool windowed, gs_gfx_bytes title, int64_t width, int64_t 
                            (formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+    /* SDL's own names. SDL_GPU_DRIVER in the environment still wins over
+       this, as SDL reads its hint first. */
+    const char *name = backend == GS_GFX_VULKAN ? "vulkan"
+                     : backend == GS_GFX_D3D12 ? "direct3d12"
+                     : backend == GS_GFX_METAL ? "metal" : NULL;
+    if (name) SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, name);
     gfx.dev = SDL_CreateGPUDeviceWithProperties(props);
     if (!gfx.dev) {
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
@@ -567,7 +600,7 @@ static bool gfx_start(bool windowed, gs_gfx_bytes title, int64_t width, int64_t 
     }
     SDL_DestroyProperties(props);
     if (!gfx.dev) {
-        gfx_fail("no GPU device: %s", SDL_GetError());
+        gfx_fail("no GPU device%s%s: %s", name ? " on " : "", name ? name : "", SDL_GetError());
         gs_gfx_close();
         return false;
     }
@@ -608,6 +641,7 @@ static bool gfx_start(bool windowed, gs_gfx_bytes title, int64_t width, int64_t 
                 }
             }
         }
+        gfx_record_native(false);
         SDL_GetWindowSizeInPixels(gfx.window, &pw, &ph);
         gfx_update_input_scale();
         gfx_seed_mouse();
@@ -648,11 +682,13 @@ void gs_gfx_close(void) {
         SDL_WaitForGPUIdle(gfx.dev);
         gfx_release_pipelines();
         gfx_release_resources();
+        gfx_release_fences(true);
         gfx_staging_close();
         if (gfx.window) SDL_ReleaseWindowFromGPUDevice(gfx.dev, gfx.window);
         SDL_DestroyGPUDevice(gfx.dev);
     }
     free(gfx.events);
+    free(gfx.waiting);
     for (int i = 0; i < gfx.ninjected; i++) SDL_free(gfx.injected[i]);
     free(gfx.injected);
     SDL_free(gfx.clipboard);
@@ -736,6 +772,11 @@ void gs_gfx_quit(void) { gfx.quit = true; }
    and for how many frames it retries a present that got no image. */
 #define GFX_IDLE_WAIT_MS 1000
 #define GFX_PRESENT_TRIES 8
+/* With a pad open that the system doesn't wake the wait for, and focus
+   (without it SDL drops pad input), the idle wait ends this often, so frame()
+   reads the pads and the program sees a stick move, with its own deadzone, as
+   soon as it would while drawing. */
+#define GFX_GAMEPAD_WAIT_MS 16
 
 #ifdef SDL_PLATFORM_IOS
 /* UIKit has no WaitEventTimeout, so SDL_WaitEventTimeout() polls every 1 ms.
@@ -784,20 +825,14 @@ static void gfx_wait_events(int ms) {
 static void gfx_wait_events(int ms) { SDL_WaitEventTimeout(NULL, ms); }
 #endif
 
-/* With a pad open that the system doesn't wake the wait for, and focus
-   (without it SDL drops pad input), the idle wait ends this often, so frame()
-   reads the pads and the program sees a stick move, with its own deadzone, as
-   soon as it would while drawing. */
-#define GFX_GAMEPAD_WAIT_MS 16
-
 /* frame()'s wait after a frame that drew nothing. */
 static void gfx_idle_wait(int ms) {
     bool read = false;
     for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++)
         if (gfx.gamepads[i].pad && !gfx.gamepads[i].wakes) read = true;
-    gfx.waiting = true;
+    gfx.idle_waiting = true;
     gfx_wait_events(read && gfx.focused ? GFX_GAMEPAD_WAIT_MS : ms);
-    gfx.waiting = false;
+    gfx.idle_waiting = false;
 }
 
 /* Shows the screen in the window: a blit into the swapchain texture, which
@@ -931,7 +966,7 @@ static int gfx_gamepad_slot_of(SDL_JoystickID id) {
 /* Ends the idle wait for a pad the system read (SYSTEM_GAMEPADS), with an
    event of gfx's own that frame() passes over. */
 static void gfx_pad_wake(void) {
-    if (!gfx.waiting) return;
+    if (!gfx.idle_waiting) return;
     if (!gfx.wake_event) gfx.wake_event = SDL_RegisterEvents(1);
     if (!gfx.wake_event) return;
     SDL_Event e;
@@ -1155,7 +1190,10 @@ uint8_t gs_gfx_frame(void) {
         else if (work) gfx.expose = GFX_PRESENT_TRIES;
         else if (gfx.expose > 0) gfx.expose--;
     }
-    if (gfx.dev) gfx_submit();
+    if (gfx.dev) {
+        gfx_submit();
+        gfx_release_fences(false);
+    }
     gfx.gpu_work = false;
     if (on_demand && gfx.window && gfx.frames > 0 && !shown && gfx.expose <= 0 && !gfx.quit) {
         uint64_t t0 = SDL_GetTicksNS();

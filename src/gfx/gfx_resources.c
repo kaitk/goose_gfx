@@ -137,10 +137,43 @@ static void gfx_staging_done(SDL_GPUTransferBuffer *tb) {
     if (tb != gfx_staging) SDL_ReleaseGPUTransferBuffer(gfx.dev, tb);
 }
 
+/* The zeros a new buffer holds past its data are copied from a zeroed
+   buffer on the GPU, as many times as it takes, made on first use and kept
+   for the device's life. A buffer of a gigabyte then costs a gigabyte of
+   copies within GPU memory, where one upload of it would map and clear a
+   gigabyte of host memory first and then cross the bus. */
+#define GFX_ZEROS_SIZE (4u << 20)
+static SDL_GPUBuffer *gfx_zeros;
+
+static bool gfx_upload_buffer(SDL_GPUBuffer *buf, uint32_t offset, const void *data,
+                              uint32_t len, uint32_t zeros, bool fresh, bool cycle,
+                              const char *what);
+
+static bool gfx_have_zeros(void) {
+    if (gfx_zeros) return true;
+    SDL_GPUBufferCreateInfo ci;
+    SDL_zero(ci);
+    ci.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+    ci.size = GFX_ZEROS_SIZE;
+    SDL_GPUBuffer *zeros = SDL_CreateGPUBuffer(gfx.dev, &ci);
+    if (!zeros) return gfx_sdl_fail("creating a buffer");
+    uint8_t *none = (uint8_t *)calloc(1, GFX_ZEROS_SIZE);
+    bool ok = gfx_upload_buffer(zeros, 0, none, GFX_ZEROS_SIZE, 0, true, false, "buffer");
+    free(none);
+    if (!ok) {
+        SDL_ReleaseGPUBuffer(gfx.dev, zeros);
+        return false;
+    }
+    gfx_zeros = zeros;
+    return true;
+}
+
 void gfx_staging_close(void) {
     if (gfx_staging && gfx.dev) SDL_ReleaseGPUTransferBuffer(gfx.dev, gfx_staging);
+    if (gfx_zeros && gfx.dev) SDL_ReleaseGPUBuffer(gfx.dev, gfx_zeros);
     gfx_staging = NULL;
     gfx_staging_used = 0;
+    gfx_zeros = NULL;
 }
 
 /* Where a copy is recorded. A new resource's first contents go through a
@@ -169,31 +202,48 @@ static bool gfx_copy_done(SDL_GPUCommandBuffer *cb, bool fresh) {
 
 /* Writes `len` bytes of `data` and then `zeros` zero bytes into `buf` at
    `offset`. `cycle` lets SDL give the buffer fresh memory when a draw still
-   pending uses the old, for a rewrite of the whole buffer only. */
+   pending uses the old, for a rewrite of the whole buffer by `data` only. */
 static bool gfx_upload_buffer(SDL_GPUBuffer *buf, uint32_t offset, const void *data,
                               uint32_t len, uint32_t zeros, bool fresh, bool cycle,
                               const char *what) {
-    uint32_t total = len + zeros;
-    if (!total) return true;
+    if (!len && !zeros) return true;
+    /* Metal on macOS copies buffers in whole 4-byte words, so the zeros up
+       to the first word boundary go with the data. */
+    uint32_t pad = (4 - (offset + len) % 4) % 4;
+    if (pad > zeros) pad = zeros;
+    uint32_t head = len + pad;
+    zeros -= pad;
+    if (zeros && !gfx_have_zeros()) return false;
     SDL_GPUCommandBuffer *cb = gfx_copy_cmd(fresh, what);
     if (!cb) return false;
     SDL_GPUTransferBuffer *tb = NULL;
-    uint32_t at;
-    uint8_t *p = gfx_staging_map(total, 16, &tb, &at);
-    if (!p) {
-        if (tb) gfx_staging_done(tb);
-        if (fresh) SDL_CancelGPUCommandBuffer(cb);
-        return false;
+    uint32_t at = 0;
+    if (head) {
+        uint8_t *p = gfx_staging_map(head, 16, &tb, &at);
+        if (!p) {
+            if (tb) gfx_staging_done(tb);
+            if (fresh) SDL_CancelGPUCommandBuffer(cb);
+            return false;
+        }
+        if (len) memcpy(p, data, len);
+        memset(p + len, 0, pad);
+        SDL_UnmapGPUTransferBuffer(gfx.dev, tb);
     }
-    if (len) memcpy(p, data, len);
-    if (zeros) memset(p + len, 0, zeros);
-    SDL_UnmapGPUTransferBuffer(gfx.dev, tb);
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
-    SDL_GPUTransferBufferLocation src = { tb, at };
-    SDL_GPUBufferRegion dst = { buf, offset, total };
-    SDL_UploadToGPUBuffer(cp, &src, &dst, cycle);
+    if (head) {
+        SDL_GPUTransferBufferLocation src = { tb, at };
+        SDL_GPUBufferRegion dst = { buf, offset, head };
+        SDL_UploadToGPUBuffer(cp, &src, &dst, cycle);
+        gfx_staging_done(tb);
+    }
+    for (uint32_t done = 0; done < zeros;) {
+        uint32_t n = zeros - done < GFX_ZEROS_SIZE ? zeros - done : GFX_ZEROS_SIZE;
+        SDL_GPUBufferLocation src = { gfx_zeros, 0 };
+        SDL_GPUBufferLocation dst = { buf, offset + head + done };
+        SDL_CopyGPUBufferToBuffer(cp, &src, &dst, n, false);
+        done += n;
+    }
     SDL_EndGPUCopyPass(cp);
-    gfx_staging_done(tb);
     return gfx_copy_done(cb, fresh);
 }
 
@@ -688,6 +738,306 @@ void gs_gfx_release_texture(gs_gfx_texture t) {
     gfx_table_remove(&gfx.textures, t.id);
 }
 
+/* --- read backs collected later --------------------------------------------- */
+
+/* Download buffers a collected read back leaves, for the next ones: making
+   one costs as much as on upload, and a program reading back each frame
+   would make one a frame. */
+#define GFX_SPARE_DOWNLOADS 4
+static SDL_GPUTransferBuffer *gfx_spare[GFX_SPARE_DOWNLOADS];
+static uint32_t gfx_spare_size[GFX_SPARE_DOWNLOADS];
+static int gfx_nspare;
+
+/* Fences no read back waits on that the GPU may not have passed yet. */
+static gfx_fence **gfx_retired;
+static int gfx_nretired, gfx_retired_cap;
+
+/* The smallest spare download buffer of at least `size` bytes, or a new one;
+   its size in *cap. */
+static SDL_GPUTransferBuffer *gfx_download_buffer(uint32_t size, uint32_t *cap) {
+    int best = -1;
+    for (int i = 0; i < gfx_nspare; i++)
+        if (gfx_spare_size[i] >= size && (best < 0 || gfx_spare_size[i] < gfx_spare_size[best]))
+            best = i;
+    if (best < 0) {
+        *cap = size;
+        return gfx_transfer(size, false);
+    }
+    SDL_GPUTransferBuffer *tb = gfx_spare[best];
+    *cap = gfx_spare_size[best];
+    gfx_nspare--;
+    gfx_spare[best] = gfx_spare[gfx_nspare];
+    gfx_spare_size[best] = gfx_spare_size[gfx_nspare];
+    return tb;
+}
+
+static void gfx_fence_drop(gfx_fence *f) {
+    if (--f->refs > 0) return;
+    if (SDL_QueryGPUFence(gfx.dev, f->fence)) {
+        SDL_ReleaseGPUFence(gfx.dev, f->fence);
+        free(f);
+        return;
+    }
+    if (gfx_nretired == gfx_retired_cap) {
+        gfx_retired_cap = gfx_retired_cap ? gfx_retired_cap * 2 : 8;
+        gfx_retired = (gfx_fence **)realloc(gfx_retired, sizeof *gfx_retired * (size_t)gfx_retired_cap);
+    }
+    gfx_retired[gfx_nretired++] = f;
+}
+
+void gfx_release_fences(bool idle) {
+    int kept = 0;
+    for (int i = 0; i < gfx_nretired; i++) {
+        gfx_fence *f = gfx_retired[i];
+        if (idle || SDL_QueryGPUFence(gfx.dev, f->fence)) {
+            SDL_ReleaseGPUFence(gfx.dev, f->fence);
+            free(f);
+        } else {
+            gfx_retired[kept++] = f;
+        }
+    }
+    gfx_nretired = kept;
+    if (idle) {
+        free(gfx_retired);
+        gfx_retired = NULL;
+        gfx_retired_cap = 0;
+    }
+}
+
+void gfx_readbacks_submitted(SDL_GPUFence *fence, bool ok) {
+    gfx_fence *shared = NULL;
+    for (int i = 0; i < gfx.nwaiting; i++) {
+        gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_find(&gfx.readbacks, gfx.waiting[i]);
+        if (!r) continue;
+        if (!ok) {
+            r->failed = true;
+        } else if (!fence) {
+            r->done = true;
+        } else {
+            if (!shared) {
+                shared = (gfx_fence *)malloc(sizeof *shared);
+                shared->fence = fence;
+                shared->refs = 0;
+            }
+            r->fence = shared;
+            shared->refs++;
+        }
+    }
+    gfx.nwaiting = 0;
+    if (fence && !shared) SDL_ReleaseGPUFence(gfx.dev, fence);
+}
+
+/* A read back of `size` bytes whose copy `record` puts into the frame's
+   command buffer: after everything recorded so far, waiting for nothing. */
+static gs_gfx_readback gfx_readback(uint32_t size, const char *what,
+                                    void (*record)(SDL_GPUCopyPass *, SDL_GPUTransferBuffer *,
+                                                   const void *),
+                                    const void *arg) {
+    gs_gfx_readback h = { 0 };
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, what);
+    if (!cb) return h;
+    uint32_t cap;
+    SDL_GPUTransferBuffer *tb = gfx_download_buffer(size, &cap);
+    if (!tb) return h;
+    gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_add(&gfx.readbacks, &h.id);
+    if (!r) {
+        SDL_ReleaseGPUTransferBuffer(gfx.dev, tb);
+        return h;
+    }
+    if (gfx.nwaiting == gfx.waiting_cap) {
+        gfx.waiting_cap = gfx.waiting_cap ? gfx.waiting_cap * 2 : 8;
+        gfx.waiting = (uint32_t *)realloc(gfx.waiting, sizeof *gfx.waiting * (size_t)gfx.waiting_cap);
+    }
+    gfx.waiting[gfx.nwaiting++] = h.id;
+    r->tb = tb;
+    r->size = size;
+    r->cap = cap;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    record(cp, tb, arg);
+    SDL_EndGPUCopyPass(cp);
+    return h;
+}
+
+static void gfx_record_buffer(SDL_GPUCopyPass *cp, SDL_GPUTransferBuffer *tb, const void *arg) {
+    SDL_GPUTransferBufferLocation dst = { tb, 0 };
+    SDL_DownloadFromGPUBuffer(cp, (const SDL_GPUBufferRegion *)arg, &dst);
+}
+
+gs_gfx_readback gs_gfx_read_buffer_later(gs_gfx_buffer b, int64_t offset, int64_t size) {
+    gs_gfx_readback h = { 0 };
+    if (!gfx_need_device("read_buffer_later")) return h;
+    gfx_buffer_slot *s = gfx_buffer_slot_of(b);
+    if (!s) return h;
+    if (offset < 0 || size < 1 || offset + size > (int64_t)s->size) {
+        gfx_misuse("read_buffer_later: %lld bytes at %lld are not all in a buffer of %u",
+                   (long long)size, (long long)offset, s->size);
+        return h;
+    }
+    SDL_GPUBufferRegion src = { s->buf, (Uint32)offset, (Uint32)size };
+    return gfx_readback((uint32_t)size, "read_buffer_later", gfx_record_buffer, &src);
+}
+
+static void gfx_record_texture(SDL_GPUCopyPass *cp, SDL_GPUTransferBuffer *tb, const void *arg) {
+    const SDL_GPUTextureRegion *reg = (const SDL_GPUTextureRegion *)arg;
+    SDL_GPUTextureTransferInfo dst;
+    SDL_zero(dst);
+    dst.transfer_buffer = tb;
+    dst.pixels_per_row = reg->w;
+    dst.rows_per_layer = reg->h;
+    SDL_DownloadFromGPUTexture(cp, reg, &dst);
+}
+
+gs_gfx_readback gs_gfx_read_texture_later(gs_gfx_texture t, const gs_gfx_region *region) {
+    gs_gfx_readback h = { 0 };
+    if (!gfx_need_device("read_texture_later")) return h;
+    gfx_texture_slot *s = gfx_texture_slot_of(t);
+    SDL_GPUTextureRegion reg;
+    if (!s || !gfx_readable(s, "read_texture_later") ||
+        !gfx_region(s, region, &reg, "read_texture_later"))
+        return h;
+    uint32_t size = SDL_CalculateGPUTextureFormatSize(s->format, reg.w, reg.h, reg.d);
+    return gfx_readback(size, "read_texture_later", gfx_record_texture, &reg);
+}
+
+/* Done, failed, or not yet: never waits. */
+static bool gfx_readback_known(gfx_readback_slot *r) {
+    if (!r->done && !r->failed && r->fence && SDL_QueryGPUFence(gfx.dev, r->fence->fence)) {
+        r->done = true;
+        gfx_fence_drop(r->fence);
+        r->fence = NULL;
+    }
+    return r->done || r->failed;
+}
+
+uint8_t gs_gfx_readback_ready(gs_gfx_readback h) {
+    if (!gfx_need_device("readback_ready")) return 0;
+    gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_get(&gfx.readbacks, h.id);
+    return r && gfx_readback_known(r);
+}
+
+int64_t gs_gfx_readback_size(gs_gfx_readback h) {
+    gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_find(&gfx.readbacks, h.id);
+    return r ? r->size : 0;
+}
+
+static void gfx_free_readback(gs_gfx_readback h, gfx_readback_slot *r) {
+    if (r->fence) gfx_fence_drop(r->fence);
+    if (gfx_nspare < GFX_SPARE_DOWNLOADS) {
+        gfx_spare[gfx_nspare] = r->tb;
+        gfx_spare_size[gfx_nspare++] = r->cap;
+    } else {
+        SDL_ReleaseGPUTransferBuffer(gfx.dev, r->tb);
+    }
+    gfx_table_remove(&gfx.readbacks, h.id);
+}
+
+uint8_t gs_gfx_collect(gs_gfx_readback h, gs_gfx_bytes out) {
+    if (!gfx_need_device("collect")) return 0;
+    gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_get(&gfx.readbacks, h.id);
+    if (!r) return 0;
+    if (out.len != (int64_t)r->size)
+        return gfx_misuse("collect: %lld bytes for a read back of %u", (long long)out.len, r->size);
+    bool ok;
+    if (gfx_readback_known(r)) {
+        ok = r->done;
+    } else if (r->fence) {
+        ok = SDL_WaitForGPUFences(gfx.dev, true, &r->fence->fence, 1);
+        if (!ok) gfx_sdl_fail("waiting for the GPU");
+    } else if (gfx.pass || gfx.cpass) {
+        /* Still in the commands being recorded, which a pass holds open. */
+        return gfx_misuse("collect inside a %s pass of the frame that read it back: end the pass "
+                          "first", gfx.pass ? "render" : "compute");
+    } else {
+        ok = gfx_finish() && r->done;
+    }
+    if (ok) {
+        void *p = SDL_MapGPUTransferBuffer(gfx.dev, r->tb, false);
+        ok = p != NULL;
+        if (ok) {
+            memcpy(out.data, p, r->size);
+            SDL_UnmapGPUTransferBuffer(gfx.dev, r->tb);
+        } else {
+            gfx_sdl_fail("mapping a read back");
+        }
+    }
+    gfx_free_readback(h, r);
+    return ok;
+}
+
+void gs_gfx_release_readback(gs_gfx_readback h) {
+    if (!gfx_need_device("release_readback")) return;
+    gfx_readback_slot *r = (gfx_readback_slot *)gfx_table_get(&gfx.readbacks, h.id);
+    if (r) gfx_free_readback(h, r);
+}
+
+/* --- copies on the GPU ------------------------------------------------------- */
+
+uint8_t gs_gfx_copy_buffer(gs_gfx_buffer src, int64_t src_offset, gs_gfx_buffer dst,
+                           int64_t dst_offset, int64_t size) {
+    if (!gfx_need_device("copy_buffer")) return 0;
+    gfx_buffer_slot *s = gfx_buffer_slot_of(src), *d = gfx_buffer_slot_of(dst);
+    if (!s || !d) return 0;
+    /* Direct3D 12 can't have one buffer be both a copy's source and its
+       destination at once. */
+    if (src.id == dst.id) return gfx_misuse("copy_buffer within one buffer: copy through another");
+    /* Metal on macOS copies buffers in whole 4-byte words only. */
+    if (size < 0 || src_offset < 0 || dst_offset < 0 || (size | src_offset | dst_offset) % 4 ||
+        src_offset + size > (int64_t)s->size || dst_offset + size > (int64_t)d->size)
+        return gfx_misuse("copy_buffer: %lld bytes from %lld of a buffer of %u to %lld of one of %u "
+                          "(sizes and offsets multiples of 4)", (long long)size,
+                          (long long)src_offset, s->size, (long long)dst_offset, d->size);
+    if (!size) return 1;
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_buffer");
+    if (!cb) return 0;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    SDL_GPUBufferLocation from = { s->buf, (Uint32)src_offset };
+    SDL_GPUBufferLocation to = { d->buf, (Uint32)dst_offset };
+    SDL_CopyGPUBufferToBuffer(cp, &from, &to, (Uint32)size, false);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
+}
+
+uint8_t gs_gfx_copy_texture(gs_gfx_texture src, const gs_gfx_region *from, gs_gfx_texture dst,
+                            const gs_gfx_region *to) {
+    if (!gfx_need_device("copy_texture")) return 0;
+    gfx_texture_slot *s = gfx_texture_slot_of(src), *d = gfx_texture_slot_of(dst);
+    if (!s || !d) return 0;
+    if (s->format != d->format)
+        return gfx_misuse("copy_texture: between textures of formats %d and %d; they must be one",
+                          s->desc.format, d->desc.format);
+    if (s->desc.samples > 1 || d->desc.samples > 1)
+        return gfx_misuse("copy_texture: a multisampled texture; copy the texture it resolves to");
+    SDL_GPUTextureRegion sr, dr;
+    if (!gfx_region(s, from, &sr, "copy_texture")) return 0;
+    gs_gfx_region at = *to;
+    if ((at.w || at.h || at.d) && ((uint32_t)at.w != sr.w || (uint32_t)(at.h ? at.h : 1) != sr.h ||
+                                   (uint32_t)(at.d ? at.d : 1) != sr.d))
+        return gfx_misuse("copy_texture: the destination region is %d x %d x %d, the source's %u x "
+                          "%u x %u; give it the source's size or 0", at.w, at.h, at.d, sr.w, sr.h,
+                          sr.d);
+    at.w = (int32_t)sr.w;
+    at.h = (int32_t)sr.h;
+    at.d = (int32_t)sr.d;
+    if (!gfx_region(d, &at, &dr, "copy_texture")) return 0;
+    /* Direct3D 12 copies a depth texture a whole mip at a time, and a
+       compressed one is copied in whole blocks, which a whole mip always is. */
+    if ((gfx_is_depth(s->format) || gfx_is_compressed(s->desc.format)) &&
+        (from->w || dr.x || dr.y || dr.z || (int32_t)dr.w != gfx_mip_size(d->desc.width, at.mip) ||
+         (int32_t)dr.h != gfx_mip_size(d->desc.height, at.mip)))
+        return gfx_misuse("copy_texture: a depth or compressed texture is copied a whole mip at a "
+                          "time, onto a whole mip of the same size");
+    if (src.id == dst.id && sr.mip_level == dr.mip_level && sr.layer == dr.layer)
+        return gfx_misuse("copy_texture within one mip of one layer of a texture");
+    SDL_GPUCommandBuffer *cb = gfx_copy_cmd(false, "copy_texture");
+    if (!cb) return 0;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+    SDL_GPUTextureLocation a = { s->tex, sr.mip_level, sr.layer, sr.x, sr.y, sr.z };
+    SDL_GPUTextureLocation b = { d->tex, dr.mip_level, dr.layer, dr.x, dr.y, dr.z };
+    SDL_CopyGPUTextureToTexture(cp, &a, &b, sr.w, sr.h, sr.d, false);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
+}
+
 /* --- samplers -------------------------------------------------------------- */
 
 gs_gfx_sampler gs_gfx_create_sampler(const gs_gfx_sampler_desc *desc) {
@@ -750,11 +1100,21 @@ static void gfx_free_sampler(void *item) {
     SDL_ReleaseGPUSampler(gfx.dev, ((gfx_sampler_slot *)item)->smp);
 }
 
+static void gfx_free_readback_at_close(void *item) {
+    gfx_readback_slot *r = (gfx_readback_slot *)item;
+    SDL_ReleaseGPUTransferBuffer(gfx.dev, r->tb);
+    if (r->fence) gfx_fence_drop(r->fence);
+}
+
 void gfx_release_resources(void) {
     gfx_table_each(&gfx.buffers, gfx_free_buffer);
     gfx_table_each(&gfx.textures, gfx_free_texture);
     gfx_table_each(&gfx.samplers, gfx_free_sampler);
+    gfx_table_each(&gfx.readbacks, gfx_free_readback_at_close);
     gfx_table_clear(&gfx.buffers);
     gfx_table_clear(&gfx.textures);
     gfx_table_clear(&gfx.samplers);
+    gfx_table_clear(&gfx.readbacks);
+    for (int i = 0; i < gfx_nspare; i++) SDL_ReleaseGPUTransferBuffer(gfx.dev, gfx_spare[i]);
+    gfx_nspare = 0;
 }

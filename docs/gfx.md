@@ -186,7 +186,11 @@ fields in the same order, and the same constant values.
   the renderer remakes its surface then; on Linux the `wl_surface` or X11
   window, with `native_display()` its `wl_display` or `Display*` and
   `native_kind()` `NATIVE_WAYLAND` or `NATIVE_X11`; 0 headless. Another
-  video driver or platform fails the `open`. `screen_size()` follows the
+  video driver or platform fails the `open`. A window gfx draws into has a
+  `native_window()` too, for the platform's own calls (placing the window
+  behind others, say): the same handles, except the `NSWindow` or
+  `UIWindow` on Apple's systems, and 0 on Linux under another video
+  driver. `screen_size()` follows the
   window's size in pixels. With `WAIT_WHEN_IDLE` the renderer reports each
   frame with `presented(shown)`, and a frame that showed nothing makes the
   next `frame()` wait; `needs_present()` is true for a few frames after the
@@ -249,11 +253,52 @@ fields in the same order, and the same constant values.
 * **Alpha-to-coverage** (`PipelineDesc.alpha_to_coverage`) turns the first
   target's alpha into a sample mask in a multisampled target, for cut-out
   foliage and fences without sorting; with one sample it does nothing.
+* **Indirect draws and dispatches** read their arguments from a
+  `BUFFER_INDIRECT` buffer, which a compute shader fills when it is also
+  `BUFFER_COMPUTE_WRITE`, so work sized on the GPU needs no read back to
+  size it. SDL_GPU orders a pass after the writes of the passes before it,
+  never after its own, so `dispatch_indirect` from a buffer its own compute
+  pass writes is a misuse. SDL_GPU has no draw count read from a buffer (as
+  `vkCmdDrawIndirectCount` has), so the count of `draw_indirect` comes from
+  the program: a list of a fixed length, with records of 0 instances unused.
+* **A compute pass writes one mip of one layer** of each read-write texture,
+  as SDL_GPU binds them: a `TextureView` names it, and a plain `Texture` is
+  mip 0 of layer 0. A cube face or an array layer is an `image2D` to the
+  shader. A 3D texture is written whole at a mip, since SDL_GPU views all
+  of its depth there, so its view's layer is 0. SDL_GPU's rule on reading in
+  the same pass stands: only a `COMPUTE_READ_WRITE` texture is read where it
+  is written.
 * **Copies are in program order.** A new resource's first contents go through
   a command buffer of their own; any other upload, readback or mip generation
   is recorded in the frame's command buffer, and so happens between passes. A
   rewrite of a whole buffer lets SDL cycle it rather than wait for a draw still
-  using it. Readback submits and waits.
+  using it. Readback submits and waits. `copy_buffer` and `copy_texture`
+  copy between GPU resources in the same order, without cycling, since they
+  may leave part of the destination as it was. Direct3D 12 can't make one
+  buffer, or one mip of one layer, both a copy's source and its destination,
+  so copying within one is a misuse; Metal on macOS copies buffers in
+  4-byte words; and Direct3D 12 copies depth a whole mip at a time.
+* **A read back can be collected later.** `read_buffer_later` and
+  `read_texture_later` record the copy into a download buffer as
+  `read_buffer` does, but return a `Readback` instead of waiting. The read
+  backs recorded into a command buffer share the fence its submit acquires,
+  and `readback_ready` asks it without waiting; `collect` waits only for one
+  that isn't ready, submitting the frame's commands first if they still hold
+  it. A fence is released once no read back needs it and the GPU has passed
+  it, checked at each `frame()`, since SDL may hand a released fence out
+  again. Collected download buffers are kept, up to 4, for the next read
+  backs: a program reading counters back every frame makes no new one.
+* **A new buffer's zeros are copied on the GPU.** What a buffer holds past
+  its data is copied from a 4 MB buffer of zeros in GPU memory, made on the
+  first use and kept for the device's life, as many times as it takes; the
+  zeros up to the first 4-byte boundary go with the data, as Metal on macOS
+  copies buffers in whole words. Uploading the zeros instead mapped and
+  cleared that much host memory and sent it over the bus: making a 512 MB
+  buffer took 146 ms on Direct3D 12 and 49 ms on Vulkan until the GPU had
+  it, and takes 18 ms on both, nearly all of it the allocation itself
+  (RTX 3080). Direct3D 12 hands out zeroed memory anyway; SDL's Vulkan
+  backend reuses its own, so a new buffer there may sit where a released
+  one was.
 * **Small uploads share one buffer.** Creating and releasing a transfer buffer
   costs a tenth of a millisecond or more each time on Direct3D 12, so uploads
   up to 4 MB are packed one after another into a 4 MB buffer kept for the
@@ -275,6 +320,14 @@ fields in the same order, and the same constant values.
 * **Shaders**: the device takes SPIR-V where it can, else DXBC, else MSL. DXBC
   is the blob's HLSL compiled at load time by `d3dcompiler_47.dll`, which ships
   with Windows 10 and 11, loaded by name. Each SDL shader is made once per blob.
+* **The backend** is SDL's choice unless an open flag names one: `VULKAN`,
+  `D3D12` or `METAL` passes SDL's name for it to the device's creation, and
+  an `open` that can't make a device there fails, saying which it asked
+  for, rather than falling back to another. SDL reads `SDL_GPU_DRIVER` before
+  the name it is given, so the environment still overrides a program's
+  choice. On Windows SDL's own choice is Direct3D 12, whose shaders are HLSL
+  compiled by FXC each time a pipeline is made; `VULKAN` takes the SPIR-V the
+  compiler made already.
 * **Debug mode** (SDL's validation, and the platform's validation layers where
   installed) is on in a debug build of the layer, with the `DEBUG` open flag,
   or `GOOSE_GFX_DEBUG=1`.
@@ -312,7 +365,7 @@ on each platform.
   vertex pulling, blending, MSAA resolve; 2D, 3D, cube and array textures,
   regions, mips, float texels, rendering into a cube face), compute (storage
   buffers, a storage texture, atomics, a compute shader sampling a texture),
-  frames and injected input, input events in order with key names and the
+  choosing the backend, frames and injected input, input events in order with key names and the
   headless clipboard, and one runtime misuse aborting as designed. They
   draw only on pixel boundaries, so their output is exact on every backend.
   They build and run AOT and JIT where the compiler has the layer, and a
@@ -376,8 +429,7 @@ screenshots from TinyCC and clang are identical.
   function's slice parameter produces invalid C at `-O1`/`-O2` (bind it to a
   local first); and a struct field's default cannot name a global constant
   (the gfx descriptions spell their defaults as numbers).
-* **API**: indirect draws,
-  stencil, blend constants, debug labels, a `Region` for readback of depth
+* **API**: stencil, blend constants, debug labels, a `Region` for readback of depth
   textures (SDL_GPU cannot download one directly), checking uniform block
   member offsets rather than size alone, and readback forms that return a
   fresh array of an explicit element type (`read_buffer<f32>(b, n)`) beside

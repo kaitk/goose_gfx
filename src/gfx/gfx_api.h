@@ -40,6 +40,7 @@ typedef struct { uint32_t id; } gs_gfx_texture;
 typedef struct { uint32_t id; } gs_gfx_sampler;
 typedef struct { uint32_t id; } gs_gfx_pipeline;
 typedef struct { uint32_t id; } gs_gfx_compute_pipeline;
+typedef struct { uint32_t id; } gs_gfx_readback;
 
 /* One input event of a frame, in the order they came: the fields a kind has
    are the ones that mean something for it. */
@@ -59,6 +60,14 @@ typedef struct {
 typedef struct { gs_gfx_buffer *data; int64_t len; } gs_gfx_buffer_slice;
 typedef struct { gs_gfx_event *data; int64_t len; } gs_gfx_event_slice;
 typedef struct { gs_gfx_texture *data; int64_t len; } gs_gfx_texture_slice;
+
+/* One mip of one layer of a texture, written by a compute pass; of a 3D
+   texture, all of its depth at that mip. */
+typedef struct {
+    gs_gfx_texture texture;
+    int32_t mip, layer;
+} gs_gfx_texture_view;
+typedef struct { gs_gfx_texture_view *data; int64_t len; } gs_gfx_texture_view_slice;
 
 typedef struct { int32_t x, y; } gs_gfx_int2;
 typedef struct { float x, y; } gs_gfx_float2;
@@ -186,6 +195,14 @@ typedef struct {
     X(uint8_t, gs_gfx_read_buffer, (gs_gfx_buffer b, int64_t offset, gs_gfx_bytes out)) \
     X(int64_t, gs_gfx_buffer_size, (gs_gfx_buffer b)) \
     X(void, gs_gfx_release_buffer, (gs_gfx_buffer b)) \
+    /* Read backs collected later. */ \
+    X(gs_gfx_readback, gs_gfx_read_buffer_later, (gs_gfx_buffer b, int64_t offset, int64_t size)) \
+    X(gs_gfx_readback, gs_gfx_read_texture_later, (gs_gfx_texture t, const gs_gfx_region *region)) \
+    X(uint8_t, gs_gfx_readback_ready, (gs_gfx_readback r)) \
+    X(int64_t, gs_gfx_readback_size, (gs_gfx_readback r)) \
+    X(uint8_t, gs_gfx_collect, (gs_gfx_readback r, gs_gfx_bytes out)) \
+    X(void, gs_gfx_release_readback, (gs_gfx_readback r)) \
+    X(uint8_t, gs_gfx_copy_buffer, (gs_gfx_buffer src, int64_t src_offset, gs_gfx_buffer dst, int64_t dst_offset, int64_t size)) \
     /* Textures and samplers. */ \
     X(gs_gfx_texture, gs_gfx_create_texture, (const gs_gfx_texture_desc *desc)) \
     X(gs_gfx_texture, gs_gfx_load_texture, (gs_gfx_bytes path, int64_t flags)) \
@@ -195,6 +212,7 @@ typedef struct {
     X(void, gs_gfx_generate_mips, (gs_gfx_texture t)) \
     X(uint8_t, gs_gfx_texture_info, (gs_gfx_texture t, gs_gfx_texture_desc *out)) \
     X(void, gs_gfx_release_texture, (gs_gfx_texture t)) \
+    X(uint8_t, gs_gfx_copy_texture, (gs_gfx_texture src, const gs_gfx_region *from, gs_gfx_texture dst, const gs_gfx_region *to)) \
     X(uint8_t, gs_gfx_format_supported, (int32_t format, int32_t usage)) \
     X(uint8_t, gs_gfx_samples_supported, (int32_t format, int32_t samples)) \
     X(gs_gfx_sampler, gs_gfx_create_sampler, (const gs_gfx_sampler_desc *desc)) \
@@ -218,11 +236,15 @@ typedef struct {
     X(void, gs_gfx_scissor, (int64_t x, int64_t y, int64_t w, int64_t h)) \
     X(void, gs_gfx_draw, (int64_t vertices, int64_t instances, int64_t first_vertex, int64_t first_instance)) \
     X(void, gs_gfx_draw_indexed, (int64_t indices, int64_t instances, int64_t first_index, int64_t vertex_offset, int64_t first_instance)) \
+    X(void, gs_gfx_draw_indirect, (gs_gfx_buffer b, int64_t offset, int64_t draws)) \
+    X(void, gs_gfx_draw_indexed_indirect, (gs_gfx_buffer b, int64_t offset, int64_t draws)) \
     /* Compute. */ \
     X(uint8_t, gs_gfx_begin_compute, (gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_slice rw_textures)) \
+    X(uint8_t, gs_gfx_begin_compute_views, (gs_gfx_buffer_slice rw_buffers, gs_gfx_texture_view_slice rw_textures)) \
     X(void, gs_gfx_end_compute, (void)) \
     X(void, gs_gfx_bind_compute_pipeline, (gs_gfx_compute_pipeline p)) \
-    X(void, gs_gfx_dispatch, (int64_t x, int64_t y, int64_t z))
+    X(void, gs_gfx_dispatch, (int64_t x, int64_t y, int64_t z)) \
+    X(void, gs_gfx_dispatch_indirect, (gs_gfx_buffer b, int64_t offset))
 
 #define GS_GFX_PROTO(ret, name, params) ret name params;
 GS_GFX_API(GS_GFX_PROTO)
@@ -241,6 +263,9 @@ GS_GFX_API(GS_GFX_PROTO)
     X(i32, WAIT_WHEN_IDLE, 256) \
     X(i32, SYSTEM_GAMEPADS, 128) \
     X(i32, WINDOW_ONLY, 64) \
+    X(i32, VULKAN, 512) \
+    X(i32, D3D12, 1024) \
+    X(i32, METAL, 2048) \
     /* native_kind() on Linux. */ \
     X(i32, NATIVE_WAYLAND, 1) \
     X(i32, NATIVE_X11, 2) \
