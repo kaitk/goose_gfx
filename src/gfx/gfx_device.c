@@ -6,6 +6,11 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
+#ifdef SDL_PLATFORM_IOS
+#include <CoreFoundation/CoreFoundation.h>
+
+static bool SDLCALL gfx_wake_watch(void *userdata, SDL_Event *e);
+#endif
 #ifdef SDL_PLATFORM_APPLE
 #include <SDL3/SDL_metal.h>
 #endif
@@ -686,6 +691,9 @@ void gs_gfx_close(void) {
         SDL_DestroyCursor(gfx.cursors[i]);
     for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++)
         if (gfx.gamepads[i].pad) SDL_CloseGamepad(gfx.gamepads[i].pad);
+#ifdef SDL_PLATFORM_IOS
+    if (gfx.wake_watched) SDL_RemoveEventWatch(gfx_wake_watch, NULL);
+#endif
     if (gfx.gamepad_inited) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     if (gfx.video_inited) SDL_QuitSubSystem(SDL_INIT_VIDEO);
 #ifdef SDL_PLATFORM_ANDROID
@@ -751,6 +759,53 @@ void gs_gfx_quit(void) { gfx.quit = true; }
    ends this often, so frame() reads the pads and the program sees a stick
    move, with its own deadzone, as soon as it would while drawing. */
 #define GFX_GAMEPAD_WAIT_MS 16
+
+#ifdef SDL_PLATFORM_IOS
+/* UIKit has no WaitEventTimeout, so SDL_WaitEventTimeout() polls every 1 ms.
+   The idle wait runs the main run loop instead, which sleeps until a source
+   fires or the timeout. An event pushed from another thread (an SDL timer's)
+   signals a source of gfx's own to end the wait; a source stays signalled
+   until handled, so a push just before the wait isn't lost. */
+static CFRunLoopRef gfx_main_loop;
+static CFRunLoopSourceRef gfx_wake_source;
+
+static void gfx_wake_perform(void *info) { (void)info; }
+
+static bool SDLCALL gfx_wake_watch(void *userdata, SDL_Event *e) {
+    (void)userdata;
+    (void)e;
+    if (!SDL_IsMainThread()) {
+        CFRunLoopSourceSignal(gfx_wake_source);
+        CFRunLoopWakeUp(gfx_main_loop);
+    }
+    return true;
+}
+
+/* Waits up to ms for an event. A source that brings none puts the run loop
+   back to sleep. */
+static void gfx_wait_events(int ms) {
+    if (!gfx_wake_source) {
+        CFRunLoopSourceContext c;
+        SDL_zero(c);
+        c.perform = gfx_wake_perform;
+        gfx_main_loop = CFRunLoopGetCurrent();
+        gfx_wake_source = CFRunLoopSourceCreate(NULL, 0, &c);
+        CFRunLoopAddSource(gfx_main_loop, gfx_wake_source, kCFRunLoopDefaultMode);
+    }
+    /* SDL drops its event watches when its events quit, so one per open. */
+    if (!gfx.wake_watched) gfx.wake_watched = SDL_AddEventWatch(gfx_wake_watch, NULL);
+    Uint64 end = SDL_GetTicks() + (Uint64)ms;
+    for (;;) {
+        SDL_PumpEvents();
+        if (SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST)) return;
+        Uint64 now = SDL_GetTicks();
+        if (now >= end) return;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, (end - now) / 1000.0, true);
+    }
+}
+#else
+static void gfx_wait_events(int ms) { SDL_WaitEventTimeout(NULL, ms); }
+#endif
 
 /* Shows the screen in the window: a blit into the swapchain texture, which
    may be missing (a minimized window, or a surface being recreated), in which
@@ -1019,7 +1074,7 @@ uint8_t gs_gfx_frame(void) {
         bool pads = false;
         for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++) pads |= gfx.gamepads[i].pad != NULL;
         uint64_t t0 = SDL_GetTicksNS();
-        SDL_WaitEventTimeout(NULL, pads && gfx.focused ? GFX_GAMEPAD_WAIT_MS : GFX_IDLE_WAIT_MS);
+        gfx_wait_events(pads && gfx.focused ? GFX_GAMEPAD_WAIT_MS : GFX_IDLE_WAIT_MS);
         gfx.last_ns += SDL_GetTicksNS() - t0;   /* delta_time() leaves out the wait */
     }
     memset(gfx.pressed_keys, 0, sizeof gfx.pressed_keys);

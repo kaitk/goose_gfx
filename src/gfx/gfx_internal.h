@@ -215,6 +215,7 @@ typedef struct {
     int expose;
     bool unshown;
     bool lost;                          /* an SDL call failed with DEVICE_LOST */
+    bool wake_watched;                  /* iOS: the wait's event watch is added */
 
     char error[1024];
     int64_t misuse;

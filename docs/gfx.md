@@ -161,6 +161,9 @@ fields in the same order, and the same constant values.
   Android recreating its surface), the present is retried for up to 8
   frames, then after each wait until it succeeds. On Android the flag turns
   off SDL's poll sentinel, which would end every wait at once.
+  On iOS, where SDL's wait polls every millisecond, gfx runs the main run
+  loop for the timeout instead; an event pushed from another thread, such as
+  an SDL timer's, signals a run loop source of gfx's own to end it.
 * **A lost device ends the program's loop.** Once Vulkan reports
   `VK_ERROR_DEVICE_LOST`, every later wait and submit fails at once, so a
   program drawing each frame would spin. gfx prints the first such failure,
