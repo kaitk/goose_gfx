@@ -12,6 +12,10 @@
 static bool SDLCALL gfx_wake_watch(void *userdata, SDL_Event *e);
 #endif
 #ifdef SDL_PLATFORM_APPLE
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+#ifdef SDL_PLATFORM_APPLE
 #include <SDL3/SDL_metal.h>
 #endif
 
@@ -550,8 +554,15 @@ static bool gfx_start(bool windowed, gs_gfx_bytes title, int64_t width, int64_t 
     if (flags & GS_GFX_WAIT_WHEN_IDLE) SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
 #endif
     /* With a pad open, SDL_WaitEventTimeout() wakes every 1 ms to read it.
-       WAIT_WHEN_IDLE reads the pads in frame() instead, and caps the wait. */
+       WAIT_WHEN_IDLE reads the pads in frame() instead, and caps the wait
+       unless the system wakes it. */
     if (flags & GS_GFX_WAIT_WHEN_IDLE) SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+#if defined(SDL_PLATFORM_APPLE) || defined(SDL_PLATFORM_ANDROID)
+    /* SDL's HID drivers report a pad only when gfx reads it; without them the
+       GameController framework or Android reads it and says when it changes.
+       SDL reads the hint as the gamepad subsystem starts, below. */
+    if (flags & GS_GFX_SYSTEM_GAMEPADS) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
+#endif
     /* No gamepad subsystem is no gamepads, not a failure. */
     gfx.gamepad_inited = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (flags & GS_GFX_WINDOW_ONLY) return gfx_start_window_only(windowed, title, width, height, flags);
@@ -700,6 +711,9 @@ void gs_gfx_close(void) {
     if (gfx.flags & GS_GFX_WAIT_WHEN_IDLE) SDL_ResetHint(SDL_HINT_POLL_SENTINEL);
 #endif
     if (gfx.flags & GS_GFX_WAIT_WHEN_IDLE) SDL_ResetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS);
+#if defined(SDL_PLATFORM_APPLE) || defined(SDL_PLATFORM_ANDROID)
+    if (gfx.flags & GS_GFX_SYSTEM_GAMEPADS) SDL_ResetHint(SDL_HINT_JOYSTICK_HIDAPI);
+#endif
     /* What went wrong outlives the device, for gs_gfx_error after a failed
        open. */
     char error[sizeof gfx.error];
@@ -755,9 +769,10 @@ void gs_gfx_quit(void) { gfx.quit = true; }
    and for how many frames it retries a present that got no image. */
 #define GFX_IDLE_WAIT_MS 1000
 #define GFX_PRESENT_TRIES 8
-/* With a pad open and focus (without it SDL drops pad input), the idle wait
-   ends this often, so frame() reads the pads and the program sees a stick
-   move, with its own deadzone, as soon as it would while drawing. */
+/* With a pad open that the system doesn't wake the wait for, and focus
+   (without it SDL drops pad input), the idle wait ends this often, so frame()
+   reads the pads and the program sees a stick move, with its own deadzone, as
+   soon as it would while drawing. */
 #define GFX_GAMEPAD_WAIT_MS 16
 
 #ifdef SDL_PLATFORM_IOS
@@ -781,8 +796,8 @@ static bool SDLCALL gfx_wake_watch(void *userdata, SDL_Event *e) {
     return true;
 }
 
-/* Waits up to ms for an event. A source that brings none puts the run loop
-   back to sleep. */
+/* Waits up to ms for an event. A source that brings none (a gamepad change
+   handler that didn't wake, gfx_pad_changed) puts the run loop back to sleep. */
 static void gfx_wait_events(int ms) {
     if (!gfx_wake_source) {
         CFRunLoopSourceContext c;
@@ -806,6 +821,16 @@ static void gfx_wait_events(int ms) {
 #else
 static void gfx_wait_events(int ms) { SDL_WaitEventTimeout(NULL, ms); }
 #endif
+
+/* frame()'s wait after a frame that drew nothing. */
+static void gfx_idle_wait(int ms) {
+    bool read = false;
+    for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++)
+        if (gfx.gamepads[i].pad && !gfx.gamepads[i].wakes) read = true;
+    gfx.idle_waiting = true;
+    gfx_wait_events(read && gfx.focused ? GFX_GAMEPAD_WAIT_MS : ms);
+    gfx.idle_waiting = false;
+}
 
 /* Shows the screen in the window: a blit into the swapchain texture, which
    may be missing (a minimized window, or a surface being recreated), in which
@@ -934,6 +959,98 @@ static int gfx_gamepad_slot_of(SDL_JoystickID id) {
     return -1;
 }
 
+#ifdef SDL_PLATFORM_APPLE
+/* Ends the idle wait for a pad the system read (SYSTEM_GAMEPADS), with an
+   event of gfx's own that frame() passes over. */
+static void gfx_pad_wake(void) {
+    if (!gfx.idle_waiting) return;
+    if (!gfx.wake_event) gfx.wake_event = SDL_RegisterEvents(1);
+    if (!gfx.wake_event) return;
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = gfx.wake_event;
+    SDL_PushEvent(&e);
+}
+
+/* The GameController framework, through the Objective-C runtime. Each extended
+   gamepad's change handler wakes the idle wait: a button or trigger on any
+   change, a stick or the D-pad only as it crosses GFX_STICK_WAKE out of the
+   middle or back, not as a resting stick stirs. It runs on the main queue, so
+   in the wait or in frame()'s pump, where frame() reads the pad anyway. */
+#define GFX_SEND(type, ...) ((type)objc_msgSend)(__VA_ARGS__)
+#define GFX_STICK_WAKE 0.3f
+
+/* Each stick and D-pad seen (four pads' three) and whether it is off the
+   middle; cleared when a pad goes. */
+static struct { id element; bool out; } gfx_sticks[16];
+
+static void gfx_pad_changed(id element) {
+    SEL sel_kind = sel_registerName("isKindOfClass:");
+    Class dpad = objc_getClass("GCControllerDirectionPad");
+    if (!dpad || !GFX_SEND(BOOL (*)(id, SEL, Class), element, sel_kind, dpad)) {
+        gfx_pad_wake();
+        return;
+    }
+    SEL sel_value = sel_registerName("value");
+    id xaxis = GFX_SEND(id (*)(id, SEL), element, sel_registerName("xAxis"));
+    id yaxis = GFX_SEND(id (*)(id, SEL), element, sel_registerName("yAxis"));
+    float x = GFX_SEND(float (*)(id, SEL), xaxis, sel_value);
+    float y = GFX_SEND(float (*)(id, SEL), yaxis, sel_value);
+    bool out = x >= GFX_STICK_WAKE || x <= -GFX_STICK_WAKE || y >= GFX_STICK_WAKE ||
+               y <= -GFX_STICK_WAKE;
+    int free_slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (gfx_sticks[i].element == element) {
+            bool moved = gfx_sticks[i].out != out;
+            gfx_sticks[i].out = out;
+            if (moved) gfx_pad_wake();
+            return;
+        }
+        if (!gfx_sticks[i].element && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        gfx_sticks[free_slot].element = element;
+        gfx_sticks[free_slot].out = out;
+    }
+    if (out) gfx_pad_wake();
+}
+
+/* Sets every connected controller's change handler; whether any could be. */
+static bool gfx_watch_controllers(void) {
+    Class gc = objc_getClass("GCController");
+    if (!gc) return false;
+    void (^handler)(id, id) = ^(id gamepad, id element) {
+        (void)gamepad;
+        gfx_pad_changed(element);
+    };
+    id all = GFX_SEND(id (*)(id, SEL), (id)gc, sel_registerName("controllers"));
+    unsigned long n = all ? GFX_SEND(unsigned long (*)(id, SEL), all, sel_registerName("count")) : 0;
+    bool set = false;
+    for (unsigned long i = 0; i < n; i++) {
+        id c = GFX_SEND(id (*)(id, SEL, unsigned long), all, sel_registerName("objectAtIndex:"), i);
+        id gamepad = GFX_SEND(id (*)(id, SEL), c, sel_registerName("extendedGamepad"));
+        if (!gamepad) continue;
+        GFX_SEND(void (*)(id, SEL, id), gamepad, sel_registerName("setValueChangedHandler:"),
+                 (id)handler);
+        set = true;
+    }
+    return set;
+}
+#endif
+
+/* Whether the system wakes the idle wait for a pad just opened. */
+static bool gfx_pad_wakes(void) {
+    if (!(gfx.flags & GS_GFX_SYSTEM_GAMEPADS) || !(gfx.flags & GS_GFX_WAIT_WHEN_IDLE)) return false;
+#if defined(SDL_PLATFORM_ANDROID)
+    /* Android's input events reach SDL as they happen, and end the wait. */
+    return true;
+#elif defined(SDL_PLATFORM_APPLE)
+    return gfx_watch_controllers();
+#else
+    return false;
+#endif
+}
+
 static void gfx_gamepad_added(SDL_JoystickID id) {
     if (gfx_gamepad_slot_of(id) >= 0) return;
     for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++) {
@@ -943,6 +1060,7 @@ static void gfx_gamepad_added(SDL_JoystickID id) {
         gfx.gamepads[i].pad = pad;
         gfx.gamepads[i].id = id;
         gfx.gamepads[i].buttons = gfx.gamepads[i].pressed = gfx.gamepads[i].released = 0;
+        gfx.gamepads[i].wakes = gfx_pad_wakes();
         gfx.gamepad_changes++;
         return;
     }
@@ -956,7 +1074,11 @@ static void gfx_gamepad_removed(SDL_JoystickID id) {
     gfx.gamepads[i].released |= gfx.gamepads[i].buttons;
     gfx.gamepads[i].buttons = 0;
     gfx.gamepads[i].pad = NULL;
+    gfx.gamepads[i].wakes = false;
     gfx.gamepad_changes++;
+#ifdef SDL_PLATFORM_APPLE
+    SDL_zeroa(gfx_sticks);
+#endif
 }
 
 static void gfx_gamepad_button(SDL_JoystickID id, uint8_t button, bool down) {
@@ -1071,10 +1193,8 @@ uint8_t gs_gfx_frame(void) {
     }
     gfx.gpu_work = false;
     if (on_demand && gfx.window && gfx.frames > 0 && !shown && gfx.expose <= 0 && !gfx.quit) {
-        bool pads = false;
-        for (int i = 0; i < GS_GFX_MAX_GAMEPADS; i++) pads |= gfx.gamepads[i].pad != NULL;
         uint64_t t0 = SDL_GetTicksNS();
-        gfx_wait_events(pads && gfx.focused ? GFX_GAMEPAD_WAIT_MS : GFX_IDLE_WAIT_MS);
+        gfx_idle_wait(GFX_IDLE_WAIT_MS);
         gfx.last_ns += SDL_GetTicksNS() - t0;   /* delta_time() leaves out the wait */
     }
     memset(gfx.pressed_keys, 0, sizeof gfx.pressed_keys);

@@ -258,6 +258,7 @@ GS_GFX_API(GS_GFX_PROTO)
     X(i32, NO_VSYNC, 16) \
     X(i32, DEBUG, 32) \
     X(i32, WAIT_WHEN_IDLE, 256) \
+    X(i32, SYSTEM_GAMEPADS, 128) \
     X(i32, WINDOW_ONLY, 64) \
     X(i32, VULKAN, 512) \
     X(i32, D3D12, 1024) \

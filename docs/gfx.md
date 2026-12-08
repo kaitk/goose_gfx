@@ -234,6 +234,12 @@ fields in the same order, and the same constant values.
   at each `frame()`, and while a pad is open and the window has focus the
   idle wait lasts 16 ms rather than a second, so a stick move shows as soon
   as it would while drawing.
+  The `SYSTEM_GAMEPADS` open flag lets the system read the pads on Apple's
+  systems and Android instead of SDL's HID drivers, and wake the wait itself;
+  on Apple's systems gfx sets each pad's GameController change handler,
+  replacing the program's. The system's drivers know fewer pads and less of
+  them (no PlayStation touchpad, motion or light bar). Elsewhere the flag does
+  nothing.
 * **Fullscreen** is borderless, at the desktop's resolution, and SDL changes it
   asynchronously: `fullscreen()` can lag a frame or two behind
   `set_fullscreen`, and the screen follows the window as with any resize.

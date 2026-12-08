@@ -58,6 +58,11 @@ let DEBUG: i32 = 32;            // validation layers, where installed; on in a d
 // event, up to a second: an idle program uses no GPU and next to no CPU. A
 // resize leaves the screen black, so redraw when screen_size() changes.
 let WAIT_WHEN_IDLE: i32 = 256;
+// On Apple's systems and Android the system reads the gamepads, not SDL, and
+// wakes WAIT_WHEN_IDLE's wait when one is used. It knows fewer pads and less
+// of them (no PlayStation touchpad, motion or light bar). On Apple, with
+// WAIT_WHEN_IDLE, gfx replaces each pad's valueChangedHandler with its own.
+let SYSTEM_GAMEPADS: i32 = 128;
 // A window, input, events and time, and no GPU device: another renderer draws
 // into native_window() and tells presented() what it showed each frame.
 let WINDOW_ONLY: i32 = 64;
